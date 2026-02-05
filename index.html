@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Safe Route Finder (Multi-Color Warning)</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.css" />
+
+    <style>
+        body { margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; }
+        #map { height: 100vh; width: 100%; }
+
+        .leaflet-routing-container { display: none !important; }
+        
+        .info {
+            position: absolute; top: 10px; right: 10px; z-index: 999;
+            background: white; padding: 15px; width: 320px;
+            border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+        }
+        h3 { margin: 0 0 5px 0; color: #333; }
+        
+        .status-box {
+            margin-top: 15px; padding: 10px; 
+            background: #f8f9fa; border: 1px solid #ddd; border-radius: 5px;
+            max-height: 400px; overflow-y: auto;
+            font-size: 14px;
+        }
+        
+        .route-card {
+            background: #fff; border: 1px solid #ccc; 
+            padding: 10px; margin-bottom: 10px; border-radius: 5px;
+            font-size: 13px;
+        }
+        
+        .cost-box {
+            color: #fff; padding: 8px; text-align: center; 
+            margin-top: 8px; border-radius: 4px;
+            font-weight: bold; font-size: 15px;
+        }
+        
+        .safe { border-left: 6px solid #28a745; background: #eaffea; } 
+        .danger { border-left: 6px solid #dc3545; background: #fff0f0; } 
+
+        .legend { font-size: 12px; margin-top: 5px; color: #555; }
+        .dot { height: 10px; width: 10px; border-radius: 50%; display: inline-block; margin-right: 5px; }
+
+        button {
+            width: 100%; padding: 8px; margin-top: 10px;
+            background: #007bff; color: white; border: none; border-radius: 4px;
+            cursor: pointer; font-weight: bold;
+        }
+        button:hover { background: #0056b3; }
+
+        /* Live Location Button Style */
+        .btn-live { background: #17a2b8; margin-top: 5px; }
+        .btn-live:hover { background: #138496; }
+    </style>
+</head>
+<body>
+
+    <div class="info">
+        <h3>🛡️ Safe Route Finder</h3>
+        <div class="legend">
+            <div><span class="dot" style="background:red;"></span> Normal Crime Spot</div>
+            <div><span class="dot" style="background:yellow; border: 1px solid black;"></span> ⚠️ <b>Main Route Risk</b></div>
+            <div><span class="dot" style="background:orange; border: 1px solid black;"></span> 🔸 <b>Alt Route Risk</b></div>
+        </div>
+
+        <div id="results" class="status-box">
+            🔄 Connecting to Database...
+        </div>
+        
+        <button class="btn-live" onclick="findMyLocation()">📍 My Live Location</button>
+        
+        <button onclick="window.location.reload()">🔄 Reset Map</button>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.js"></script>
+
+    <script>
+        var mapboxToken = 'pk.eyJ1Ijoic2hhbWltMTIzNDU2Nzg5IiwiYSI6ImNta2pvaDF2bDE0azAzZW9kbTJmb29iYWYifQ.UjhgQT5x_FwS7Gy_tFI_pg'; 
+
+        var map = L.map('map').setView([23.8103, 90.4125], 13); 
+
+        L.tileLayer('https://api.mapbox.com/styles/v1/mapbox/streets-v11/tiles/{z}/{x}/{y}?access_token=' + mapboxToken, {
+            attribution: '© Mapbox'
+        }).addTo(map);
+
+        var allMarkers = []; 
+
+        async function fetchCrimeData() {
+            try {
+                // NOTE: Make sure this file exists, otherwise replace with dummy data for testing
+                let response = await fetch('get_crimes.php');
+                let data = await response.json();
+
+                if (data.error) {
+                    document.getElementById('results').innerHTML = "❌ DB Error: " + data.error;
+                    return;
+                }
+
+                if (data.length === 0) {
+                    document.getElementById('results').innerHTML = "⚠️ No crimes found.";
+                } else {
+                    document.getElementById('results').innerHTML = `✅ <b>${data.length}</b> Crime spots loaded.<br>Select Start & End points.`;
+                }
+
+                data.forEach(spot => {
+                    if(spot.lat && spot.lng) {
+                        let color = (spot.type === 'Police Record') ? '#8b0000' : 'red';
+                        
+                        let marker = L.circleMarker([spot.lat, spot.lng], {
+                            radius: 6, 
+                            fillColor: color, 
+                            color: "#fff", 
+                            weight: 1, 
+                            fillOpacity: 0.8
+                        }).bindPopup(`<b>${spot.type}</b><br>${spot.crime_name || ''}`);
+
+                        marker.originalColor = color; 
+                        marker.addTo(map);
+                        allMarkers.push(marker);
+                    }
+                });
+
+            } catch (err) {
+                console.error(err);
+                // Fallback message if PHP is not running
+                document.getElementById('results').innerHTML = "⚠️ DB Connection Failed (Check console)";
+            }
+        }
+
+        fetchCrimeData();
+
+        // ==========================================
+        // ROUTING LOGIC
+        // ==========================================
+        var control = null;
+        var startPoint = null;
+        var endPoint = null;
+        var userLocationMarker = null; // Variable to store blue dot
+
+        // 🔥 LIVE LOCATION FUNCTION 🔥
+        function findMyLocation() {
+            if (!navigator.geolocation) {
+                alert("Geolocation is not supported by your browser");
+                return;
+            }
+
+            document.getElementById('results').innerHTML = "🛰️ Locating you...";
+
+            navigator.geolocation.getCurrentPosition(function(position) {
+                var lat = position.coords.latitude;
+                var lng = position.coords.longitude;
+                var latlng = L.latLng(lat, lng);
+
+                // 1. Show Blue Dot on Map
+                if (userLocationMarker) {
+                    map.removeLayer(userLocationMarker);
+                }
+                userLocationMarker = L.circleMarker(latlng, {
+                    radius: 8,
+                    fillColor: "#3388ff",
+                    color: "#fff",
+                    weight: 2,
+                    fillOpacity: 1
+                }).addTo(map).bindPopup("You are here").openPopup();
+
+                map.setView(latlng, 15);
+
+                // 2. Automatically set as START POINT if not set
+                if (!startPoint) {
+                    startPoint = latlng;
+                    L.marker(startPoint).addTo(map).bindPopup("Start (Your Location)").openPopup();
+                    document.getElementById('results').innerHTML = "📍 Location Found!<br>Now select <b>Destination</b> on map.";
+                } else {
+                    document.getElementById('results').innerHTML = "📍 Location Updated.";
+                }
+
+            }, function(error) {
+                document.getElementById('results').innerHTML = "❌ Location Access Denied.";
+                console.error(error);
+            });
+        }
+
+        map.on('click', function(e) {
+            if (startPoint && endPoint) return; 
+
+            if (!startPoint) {
+                startPoint = e.latlng;
+                L.marker(startPoint).addTo(map).bindPopup("Start").openPopup();
+                document.getElementById('results').innerHTML = "📍 Start set. Select Destination...";
+            } else {
+                endPoint = e.latlng;
+                L.marker(endPoint).addTo(map).bindPopup("End").openPopup();
+                calculateRoutes(startPoint, endPoint);
+            }
+        });
+
+        function calculateRoutes(start, end) {
+            document.getElementById('results').innerHTML = "🔍 Scanning Routes...";
+
+            control = L.Routing.control({
+                waypoints: [L.latLng(start.lat, start.lng), L.latLng(end.lat, end.lng)],
+                router: L.Routing.mapbox(mapboxToken, { 
+                    profile: 'mapbox/driving-traffic', 
+                    alternatives: true 
+                }),
+                showAlternatives: true,
+                lineOptions: { styles: [{color: 'blue', opacity: 0.6, weight: 6}] },
+                altLineOptions: { styles: [{color: 'gray', opacity: 0.7, weight: 6, dashArray: '5,10'}] }, 
+                createMarker: function() { return null; }
+            }).addTo(map);
+
+            control.on('routesfound', function(e) {
+                var routes = e.routes;
+                var resultsHTML = "";
+                
+                resetMarkers();
+                highlightCrimesOnMap(routes);
+
+                routes.forEach((route, index) => {
+                    var crimeCount = countCrimesOnRoute(route.coordinates);
+                    var distanceKm = (route.summary.totalDistance / 1000).toFixed(2);
+                    var totalCost = crimeCount; 
+
+                    var statusClass = (totalCost <= 2) ? "safe" : "danger";
+                    var statusText = (totalCost <= 2) ? "✅ Safe Route" : "⚠️ High Risk";
+                    var boxColor = (totalCost <= 2) ? "#28a745" : "#dc3545";
+                    
+                    var routeTitle = (index === 0) ? "MAIN ROUTE (Blue)" : "ALT ROUTE " + index + " (Gray)";
+
+                    resultsHTML += `
+                        <div class="route-card ${statusClass}">
+                            <h4>${routeTitle}</h4>
+                            📏 Distance: ${distanceKm} km<br>
+                            💀 Crime Spots: ${crimeCount}<br>
+                            <div class="cost-box" style="background:${boxColor}">COST: ${totalCost}</div>
+                            <center><small>${statusText}</small></center>
+                        </div>
+                    `;
+                });
+
+                document.getElementById('results').innerHTML = resultsHTML;
+            });
+            
+            control.on('routingerror', function(e) {
+                document.getElementById('results').innerHTML = "❌ Error finding route.";
+            });
+        }
+
+        function countCrimesOnRoute(routeCoords) {
+            var uniqueCrimes = new Set();
+            var scanRadiusMeters = 100; 
+            
+            for (var i = 0; i < routeCoords.length; i += 10) { 
+                var routePt = L.latLng(routeCoords[i].lat, routeCoords[i].lng);
+                
+                allMarkers.forEach((marker, index) => {
+                    if (routePt.distanceTo(marker.getLatLng()) <= scanRadiusMeters) {
+                        uniqueCrimes.add(index);
+                    }
+                });
+            }
+            return uniqueCrimes.size;
+        }
+
+        function highlightCrimesOnMap(routes) {
+            var scanRadiusMeters = 100; 
+
+            function processRoute(coords, color, isPriority) {
+                for (var i = 0; i < coords.length; i += 10) { 
+                    var routePt = L.latLng(coords[i].lat, coords[i].lng);
+
+                    allMarkers.forEach(marker => {
+                        if(marker.options.fillColor === 'yellow' && !isPriority) return;
+
+                        if (routePt.distanceTo(marker.getLatLng()) <= scanRadiusMeters) {
+                            marker.setStyle({
+                                fillColor: color,
+                                color: "black",
+                                weight: 2,
+                                radius: 10,
+                                fillOpacity: 1
+                            });
+                            marker.bringToFront();
+                        }
+                    });
+                }
+            }
+
+            for (var r = 1; r < routes.length; r++) {
+                processRoute(routes[r].coordinates, 'orange', false);
+            }
+
+            if (routes.length > 0) {
+                processRoute(routes[0].coordinates, 'yellow', true);
+            }
+        }
+
+        function resetMarkers() {
+            allMarkers.forEach(marker => {
+                marker.setStyle({
+                    fillColor: marker.originalColor, 
+                    color: "#fff",
+                    weight: 1,
+                    radius: 6,
+                    fillOpacity: 0.8
+                });
+            });
+        }
+
+    </script>
+</body>
+</html>
